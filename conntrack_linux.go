@@ -23,6 +23,7 @@ const (
 type ctListener struct {
 	fd        int
 	overflows atomic.Uint64
+	stopped   atomic.Bool
 }
 
 func newCTListener() (*ctListener, error) {
@@ -47,6 +48,8 @@ func newCTListener() (*ctListener, error) {
 	return &ctListener{fd: fd}, nil
 }
 
+func (l *ctListener) close() { l.stopped.Store(true); unix.Close(l.fd) }
+
 // run reads events until the process exits and sends them to out. overflow is signalled on lost
 // whenever the kernel dropped events (ENOBUFS), so the caller can reconcile with a dump.
 func (l *ctListener) run(out chan<- CTEvent, lost chan<- struct{}) {
@@ -54,6 +57,9 @@ func (l *ctListener) run(out chan<- CTEvent, lost chan<- struct{}) {
 	for {
 		n, _, err := unix.Recvfrom(l.fd, buf, 0)
 		if err != nil {
+			if l.stopped.Load() {
+				return
+			}
 			switch {
 			case errors.Is(err, syscall.EAGAIN), errors.Is(err, syscall.EINTR):
 				continue

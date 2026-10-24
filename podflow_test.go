@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
@@ -277,15 +276,13 @@ func newHarness(t *testing.T) *harness {
 	m := newMetrics()
 	declareMetrics(m)
 	out := &bytes.Buffer{}
-	w := bufio.NewWriter(out)
 	cfg := Config{Node: "hades-02", ShortBytes: 1024, MinActive: 1024}
-	a := newAgent(cfg, k, res, dns, cls, m, w)
+	a := newAgent(cfg, k, res, dns, cls, m, out)
 	return &harness{a: a, out: out, m: m}
 }
 
 func (h *harness) lines(t *testing.T) []logLine {
 	t.Helper()
-	h.a.out.Flush()
 	var ls []logLine
 	for _, raw := range strings.Split(strings.TrimSpace(h.out.String()), "\n") {
 		if raw == "" {
@@ -455,5 +452,119 @@ func TestFlowsRunningBeforeTheAgentStartedAreBaselined(t *testing.T) {
 	got := h.metric("podflow_bytes_total")
 	if !strings.Contains(got, `direction="tx",application="PostgreSQL",category="Database"} 10000`) || !strings.Contains(got, `direction="rx",application="PostgreSQL",category="Database"} 30000`) {
 		t.Fatalf("only growth after the baseline counts:\n%s", got)
+	}
+}
+
+// ---- tailnet mode (podflow -ts) ----
+
+const sampleStatus = `{
+  "TailscaleIPs": ["100.64.0.20", "fd7a:115c:a1e0::5d3a:4b2c"],
+  "Self": {"HostName": "uk-home", "DNSName": "uk-home.tail1234.ts.net.", "TailscaleIPs": ["100.64.0.20"], "UserID": 7690067153870271, "Tags": ["tag:k8s-operator"]},
+  "Peer": {
+    "nodekey:a": {"HostName": "Pixel-7", "DNSName": "pixel-7.tail1234.ts.net.", "TailscaleIPs": ["100.64.0.7", "fd7a:115c:a1e0::7"], "UserID": 111},
+    "nodekey:b": {"HostName": "localhost", "DNSName": "localhost-1.tail1234.ts.net.", "TailscaleIPs": ["100.64.0.8"], "UserID": 111},
+    "nodekey:c": {"HostName": "zeus-02", "DNSName": "zeus-02.tail1234.ts.net.", "TailscaleIPs": ["100.64.0.21"], "UserID": 7690067153870271, "Tags": ["tag:k3s"]}
+  },
+  "User": {"111": {"LoginName": "vivaan@example.com", "DisplayName": "Vivaan"}, "7690067153870271": {"LoginName": "tagged-devices"}}
+}`
+
+func TestTailnetMapFromStatus(t *testing.T) {
+	tn := newTailnetMap()
+	if err := tn.update([]byte(sampleStatus)); err != nil {
+		t.Fatal(err)
+	}
+	if tn.exitNode() != "uk-home" || !tn.isSelf(addr("100.64.0.20")) || tn.isSelf(addr("100.64.0.7")) {
+		t.Fatalf("self: %q", tn.exitNode())
+	}
+	if d, ok := tn.lookup(addr("100.64.0.7")); !ok || d.Name != "pixel-7" || d.Owner != "vivaan@example.com" {
+		t.Fatalf("pixel: %+v %v", d, ok)
+	}
+	if d, _ := tn.lookup(addr("100.64.0.8")); d.Name != "localhost-1" {
+		t.Fatalf("a duplicate host name must use the unique MagicDNS label, got %q", d.Name)
+	}
+	if d, _ := tn.lookup(addr("100.64.0.21")); d.Owner != "tag:k3s" {
+		t.Fatalf("tagged devices are owned by their tag, got %q", d.Owner)
+	}
+	if tn.size() != 3 {
+		t.Fatalf("size %d (IPv6 addresses are not indexed)", tn.size())
+	}
+}
+
+func TestCgroupHasPod(t *testing.T) {
+	uid := "4f1d8fb1-38e4-426e-a73d-d6c9d3b714d2"
+	systemd := "0::/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod4f1d8fb1_38e4_426e_a73d_d6c9d3b714d2.slice/cri-containerd-dd2d.scope"
+	cgroupfs := "0::/kubepods/burstable/pod4f1d8fb1-38e4-426e-a73d-d6c9d3b714d2/dd2d"
+	if !cgroupHasPod(systemd, uid) || !cgroupHasPod(cgroupfs, uid) {
+		t.Fatal("pod not matched")
+	}
+	if cgroupHasPod(systemd, "67a997b4-e50e-4e54-9dbc-31deb08740c0") || cgroupHasPod("0::/system.slice/tailscaled.service", uid) {
+		t.Fatal("wrong pod matched")
+	}
+}
+
+func tsHarness(t *testing.T) (*harness, *TailnetMap) {
+	t.Helper()
+	h := newHarness(t)
+	tn := newTailnetMap()
+	if err := tn.update([]byte(sampleStatus)); err != nil {
+		t.Fatal(err)
+	}
+	h.a.res.tn = tn
+	h.a.ts = &tsMode{tn: tn}
+	return h, tn
+}
+
+func TestTailnetClientTrafficIsAttributedToTheDevice(t *testing.T) {
+	h, _ := tsHarness(t)
+	// A phone using the uk-home exit node: orig src is its tailnet address, the exit node NATs it to the pod IP.
+	o := Tuple{Proto: protoTCP, Src: addr("100.64.0.7"), Dst: addr("45.11.36.254"), SPort: 51000, DPort: 443}
+	r := Tuple{Proto: protoTCP, Src: addr("45.11.36.254"), Dst: addr("10.42.2.221"), SPort: 443, DPort: 51000}
+	h.a.dns.put(dnsAnswer{Name: "s3.eu-central-003.backblazeb2.com", Addr: addr("45.11.36.254"), TTL: 300}, time.Now())
+	h.a.event(destroy(30, o, r, 8_000, 4_000_000), time.Now())
+
+	ls := h.lines(t)
+	if len(ls) != 1 {
+		t.Fatalf("want one line: %s", h.out.String())
+	}
+	l := ls[0]
+	if l.Src.Kind != "tailnet" || l.Src.Name != "pixel-7" || l.Src.Owner != "vivaan@example.com" || l.ExitNode != "uk-home" || l.Dst.Host != "s3.eu-central-003.backblazeb2.com" || l.App != "Backblaze B2" || l.RxBytes != 4_000_000 {
+		t.Fatalf("line: %+v", l)
+	}
+	got := h.metric("podflow_tailnet_bytes_total")
+	for _, want := range []string{
+		`device="pixel-7",exit_node="uk-home",direction="rx",application="Backblaze B2",category="Storage"} 4e+06`,
+		`device="pixel-7",exit_node="uk-home",direction="tx",application="Backblaze B2",category="Storage"} 8000`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in\n%s", want, got)
+		}
+	}
+	if pods := h.metric("podflow_bytes_total"); pods != "" {
+		t.Fatalf("tailnet mode must not touch the per-pod series:\n%s", pods)
+	}
+}
+
+func TestTailnetModeIgnoresTheProxyPodsOwnTraffic(t *testing.T) {
+	h, _ := tsHarness(t)
+	h.a.res.localIPs.Store(&map[netip.Addr]struct{}{addr("10.42.2.221"): {}, addr("100.64.0.20"): {}})
+	// tailscaled's own WireGuard/DERP traffic from the pod address, and traffic from the pod's own tailnet address
+	own := Tuple{Proto: protoUDP, Src: addr("10.42.2.221"), Dst: addr("203.0.113.9"), SPort: 41642, DPort: 41641}
+	ownR := Tuple{Proto: protoUDP, Src: addr("203.0.113.9"), Dst: addr("10.42.2.221"), SPort: 41641, DPort: 41642}
+	h.a.event(destroy(31, own, ownR, 5_000, 5_000), time.Now())
+	self := Tuple{Proto: protoTCP, Src: addr("100.64.0.20"), Dst: addr("203.0.113.9"), SPort: 40000, DPort: 443}
+	selfR := Tuple{Proto: protoTCP, Src: addr("203.0.113.9"), Dst: addr("100.64.0.20"), SPort: 443, DPort: 40000}
+	h.a.event(destroy(32, self, selfR, 5_000, 5_000), time.Now())
+	if ls := h.lines(t); len(ls) != 0 || h.metric("podflow_tailnet_bytes_total") != "" {
+		t.Fatalf("the proxy pod's own traffic must be ignored: %v", ls)
+	}
+}
+
+func TestTailnetUnknownDeviceFallsBackToItsAddress(t *testing.T) {
+	h, _ := tsHarness(t)
+	o := Tuple{Proto: protoTCP, Src: addr("100.100.100.9"), Dst: addr("198.51.100.4"), SPort: 52000, DPort: 443}
+	r := Tuple{Proto: protoTCP, Src: addr("198.51.100.4"), Dst: addr("10.42.2.221"), SPort: 443, DPort: 52000}
+	h.a.event(destroy(33, o, r, 3_000, 9_000), time.Now())
+	if ls := h.lines(t); len(ls) != 1 || ls[0].Src.Name != "100.100.100.9" {
+		t.Fatalf("unknown device: %+v", ls)
 	}
 }

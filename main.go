@@ -108,6 +108,10 @@ func main() {
 		logf("NODE_NAME is required")
 		os.Exit(2)
 	}
+	if len(os.Args) > 1 && os.Args[1] == "-ts" {
+		runTS(cfg)
+		return
+	}
 
 	m := newMetrics()
 	declareMetrics(m)
@@ -118,7 +122,7 @@ func main() {
 		os.Exit(1)
 	}
 	dns := newDNSCache(20000)
-	if err := sniffDNS(dns); err != nil {
+	if _, err := sniffDNS(dns); err != nil {
 		logf("dns sniffer disabled: %v", err)
 	}
 	geo := newGeoIP(cfg.GeoDir)

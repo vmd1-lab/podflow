@@ -25,6 +25,7 @@ const (
 
 // Pod is the slice of a Kubernetes pod the agent needs to attribute traffic.
 type Pod struct {
+	UID      string
 	NS       string
 	Name     string
 	Workload string
@@ -75,6 +76,19 @@ func (k *KubeCache) pod(ip netip.Addr) *Pod {
 	k.mu.RLock()
 	defer k.mu.RUnlock()
 	return k.podByIP[ip]
+}
+
+// podsOn returns the pods on a node in a namespace whose names start with prefix, by UID.
+func (k *KubeCache) podsOn(node, ns, prefix string) map[string]*Pod {
+	k.mu.RLock()
+	defer k.mu.RUnlock()
+	out := map[string]*Pod{}
+	for uid, p := range k.podByUID {
+		if p.Node == node && p.NS == ns && strings.HasPrefix(p.Name, prefix) {
+			out[uid] = p
+		}
+	}
+	return out
 }
 
 func (k *KubeCache) service(ip netip.Addr) (Service, bool) {
@@ -215,7 +229,7 @@ func (k *KubeCache) applyPod(typ string, raw json.RawMessage) {
 	if len(ip) == 0 {
 		return
 	}
-	pod := &Pod{NS: p.Metadata.Namespace, Name: p.Metadata.Name, Workload: workloadOf(&p), Node: p.Spec.NodeName, IP: ip[0], HostNet: p.Spec.HostNetwork}
+	pod := &Pod{UID: uid, NS: p.Metadata.Namespace, Name: p.Metadata.Name, Workload: workloadOf(&p), Node: p.Spec.NodeName, IP: ip[0], HostNet: p.Spec.HostNetwork}
 	k.podByUID[uid] = pod
 	if !pod.HostNet {
 		k.podByIP[pod.IP] = pod

@@ -24,6 +24,7 @@ type Endpoint struct {
 	Host     string
 	Country  string
 	Org      string
+	Owner    string // tailnet devices: login name or tag of the owner
 }
 
 // key identifies an endpoint for aggregation (ports excluded).
@@ -46,12 +47,14 @@ type Resolver struct {
 	kube     *KubeCache
 	dns      *dnsCache
 	geo      *GeoIP
+	tn       *TailnetMap // set in tailnet mode (podflow -ts): names tailnet devices
+	fibTrie  string
 	localIPs atomic.Pointer[map[netip.Addr]struct{}]
 	unknown  atomic.Uint64 // private addresses nothing in the cluster claims
 }
 
 func newResolver(node string, kube *KubeCache, dns *dnsCache, geo *GeoIP) *Resolver {
-	r := &Resolver{node: node, kube: kube, dns: dns, geo: geo}
+	r := &Resolver{node: node, kube: kube, dns: dns, geo: geo, fibTrie: "/proc/net/fib_trie"}
 	r.refreshLocalIPs()
 	return r
 }
@@ -59,7 +62,7 @@ func newResolver(node string, kube *KubeCache, dns *dnsCache, geo *GeoIP) *Resol
 // refreshLocalIPs reads this host's own addresses from /proc/net/fib_trie (visible because the agent
 // runs in the host network namespace).
 func (r *Resolver) refreshLocalIPs() {
-	f, err := os.Open("/proc/net/fib_trie")
+	f, err := os.Open(r.fibTrie)
 	if err != nil {
 		return
 	}
@@ -110,6 +113,14 @@ func isPrivate(ip netip.Addr) bool {
 
 func (r *Resolver) resolve(ip netip.Addr, port uint16, now time.Time) Endpoint {
 	e := Endpoint{IP: ip, Port: port}
+	if r.tn != nil && cgnat.Contains(ip) {
+		// tailnet mode: a known device wins over everything else (a k3s node can be a client too)
+		e.Kind, e.Name = "tailnet", ip.String()
+		if d, ok := r.tn.lookup(ip); ok {
+			e.Name, e.Owner = d.Name, d.Owner
+		}
+		return e
+	}
 	if r.isLocalIP(ip) {
 		e.Kind, e.NS, e.Name, e.Workload, e.Local = "node", "_host", r.node, "node/"+r.node, true
 		return e

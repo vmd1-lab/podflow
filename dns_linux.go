@@ -3,6 +3,7 @@
 package main
 
 import (
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -28,24 +29,28 @@ func htons(v uint16) uint16 { return v<<8 | v>>8 }
 // CoreDNS (crossing cni0) while host-network pods use the node resolver (lo/eth0), so one socket on
 // all interfaces with a kernel BPF filter is used. The same response can be seen on several
 // interfaces; the cache update is idempotent.
-func sniffDNS(cache *dnsCache) error {
+func sniffDNS(cache *dnsCache) (func(), error) {
 	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, int(htons(unix.ETH_P_IP)))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	prog := unix.SockFprog{Len: uint16(len(udpPort53SourceFilter)), Filter: &udpPort53SourceFilter[0]}
 	if err := unix.SetsockoptSockFprog(fd, unix.SOL_SOCKET, unix.SO_ATTACH_FILTER, &prog); err != nil {
 		unix.Close(fd)
-		return err
+		return nil, err
 	}
 	tv := unix.NsecToTimeval(int64(time.Second))
 	_ = unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv)
 
+	var closed atomic.Bool
 	go func() {
 		buf := make([]byte, 4096)
 		for {
 			n, _, err := unix.Recvfrom(fd, buf, 0)
 			if err != nil {
+				if closed.Load() {
+					return
+				}
 				if err == unix.EAGAIN || err == unix.EINTR {
 					continue
 				}
@@ -68,5 +73,5 @@ func sniffDNS(cache *dnsCache) error {
 			}
 		}
 	}()
-	return nil
+	return func() { closed.Store(true); unix.Close(fd) }, nil
 }

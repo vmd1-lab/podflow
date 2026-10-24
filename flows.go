@@ -1,8 +1,9 @@
 package main
 
 import (
-	"bufio"
 	"encoding/json"
+	"io"
+	"net/netip"
 	"time"
 )
 
@@ -58,6 +59,7 @@ type logEnd struct {
 	NS       string `json:"ns,omitempty"`
 	Name     string `json:"name,omitempty"`
 	Workload string `json:"workload,omitempty"`
+	Owner    string `json:"owner,omitempty"`
 	IP       string `json:"ip"`
 	Port     uint16 `json:"port,omitempty"`
 	Host     string `json:"host,omitempty"`
@@ -73,6 +75,7 @@ type logLine struct {
 	Src        logEnd `json:"src"`
 	Dst        logEnd `json:"dst"`
 	Via        string `json:"via_service,omitempty"`
+	ExitNode   string `json:"exit_node,omitempty"`
 	App        string `json:"app"`
 	Category   string `json:"category"`
 	DurationMS int64  `json:"duration_ms,omitempty"`
@@ -101,7 +104,7 @@ type Agent struct {
 	dns   *dnsCache
 	cls   *Classifier
 	m     *Metrics
-	out   *bufio.Writer
+	out   io.Writer
 	enc   *json.Encoder
 	flows map[uint32]*flow
 	gen   uint64
@@ -113,6 +116,18 @@ type Agent struct {
 
 	started    time.Time
 	lastActive time.Time
+
+	// ts is set for the tailnet agent (podflow -ts) that runs inside a Tailscale pod's network namespace.
+	ts *tsMode
+}
+
+// tsMode makes an Agent attribute forwarded tailnet traffic to the devices that sent it. It only tracks
+// flows whose original source is a tailnet client address (never the proxy pod's own traffic, which the
+// core agent already covers), and exports podflow_tailnet_* instead of the per-pod series.
+type tsMode struct{ tn *TailnetMap }
+
+func (t *tsMode) relevant(src netip.Addr, res *Resolver) bool {
+	return cgnat.Contains(src) && !res.isLocalIP(src) && !t.tn.isSelf(src)
 }
 
 type closedFlow struct {
@@ -120,7 +135,7 @@ type closedFlow struct {
 	at   time.Time
 }
 
-func newAgent(cfg Config, kube *KubeCache, res *Resolver, dns *dnsCache, cls *Classifier, m *Metrics, out *bufio.Writer) *Agent {
+func newAgent(cfg Config, kube *KubeCache, res *Resolver, dns *dnsCache, cls *Classifier, m *Metrics, out io.Writer) *Agent {
 	a := &Agent{cfg: cfg, kube: kube, res: res, dns: dns, cls: cls, m: m, out: out,
 		flows: map[uint32]*flow{}, agg: map[aggKey]*logLine{}, closed: map[uint32]closedFlow{}, started: time.Now(), lastActive: time.Now()}
 	a.enc = json.NewEncoder(out)
@@ -132,6 +147,9 @@ func declareMetrics(m *Metrics) {
 	m.declare("podflow_bytes_total", "counter", "Bytes sent (tx) and received (rx) by a local pod or this node, by application and category.", true)
 	m.declare("podflow_flows_total", "counter", "Closed flows of a local pod or this node.", true)
 	m.declare("podflow_peer_bytes_total", "counter", "Bytes between a local workload and its peer, at workload level.", true)
+	m.declare("podflow_tailnet_bytes_total", "counter", "Bytes sent (tx) and received (rx) by a tailnet device through an exit node or subnet router, by application and category.", true)
+	m.declare("podflow_tailnet_flows_total", "counter", "Closed flows of a tailnet device through an exit node or subnet router.", true)
+	m.declare("podflow_tailnet_devices", "gauge", "Tailnet devices known to a Tailscale pod.", false)
 	m.declare("podflow_flows_without_counters_total", "counter", "Flows that predate byte accounting and carry no counters.", false)
 	m.declare("podflow_conntrack_events_total", "counter", "Conntrack events received, by type.", false)
 	m.declare("podflow_conntrack_overflows_total", "counter", "Times the kernel dropped conntrack events (recovered by the next dump).", false)
@@ -168,7 +186,7 @@ func (a *Agent) newFlow(e CTEntry, now time.Time) *flow {
 	}
 	f.overlay = e.Orig.Proto == protoUDP && dport == 8472 && f.src.Kind == "node" && f.dst.Kind == "node"
 
-	counted := func(e *Endpoint) bool { return e.Local && (e.Kind == "pod" || e.Kind == "node") }
+	counted := func(e *Endpoint) bool { return a.ts == nil && e.Local && (e.Kind == "pod" || e.Kind == "node") }
 	peer := func(e *Endpoint) (string, string, string, string) {
 		pc := ""
 		if e.Kind == "external" {
@@ -224,6 +242,12 @@ func (a *Agent) update(f *flow, e CTEntry, now time.Time) {
 	}
 	f.lastChange = now
 	a.classify(f, now)
+	if a.ts != nil {
+		exit := a.ts.tn.exitNode()
+		a.m.add("podflow_tailnet_bytes_total", lbl("device", f.src.Name, "exit_node", exit, "direction", "tx", "application", f.app, "category", f.category), float64(dO), now)
+		a.m.add("podflow_tailnet_bytes_total", lbl("device", f.src.Name, "exit_node", exit, "direction", "rx", "application", f.app, "category", f.category), float64(dR), now)
+		return
+	}
 	for _, end := range f.ends {
 		tx, rx := dO, dR
 		if !end.txIsOrig {
@@ -249,6 +273,9 @@ func delta(cur, prev uint64) uint64 {
 // shouldLog: every flow is logged exactly once cluster-wide, by the node that hosts its source. A flow
 // whose source is not a cluster endpoint (an outside client) is logged by the node hosting the destination.
 func (a *Agent) shouldLog(f *flow) bool {
+	if a.ts != nil {
+		return f.src.Kind == "tailnet"
+	}
 	if f.overlay && !a.cfg.LogOverlay {
 		return false
 	}
@@ -266,7 +293,7 @@ func (a *Agent) isShort(f *flow) bool {
 }
 
 func toLogEnd(e *Endpoint, withPort bool) logEnd {
-	l := logEnd{Kind: e.Kind, NS: e.NS, Name: e.Name, Workload: e.Workload, IP: e.IP.String(), Host: e.Host, Country: e.Country, Org: e.Org}
+	l := logEnd{Kind: e.Kind, NS: e.NS, Name: e.Name, Workload: e.Workload, IP: e.IP.String(), Host: e.Host, Country: e.Country, Org: e.Org, Owner: e.Owner}
 	if withPort {
 		l.Port = e.Port
 	}
@@ -277,7 +304,15 @@ func (a *Agent) line(f *flow, event string, now time.Time) logLine {
 	return logLine{
 		TS: now.UTC().Format("2006-01-02T15:04:05.000Z"), Event: event, Node: a.cfg.Node, Proto: protoName(f.orig.Proto),
 		Src: toLogEnd(&f.src, true), Dst: toLogEnd(&f.dst, true), Via: f.via, App: f.app, Category: f.category,
+		ExitNode: a.exitNode(),
 	}
+}
+
+func (a *Agent) exitNode() string {
+	if a.ts == nil {
+		return ""
+	}
+	return a.ts.tn.exitNode()
 }
 
 func (a *Agent) emit(l *logLine) {
@@ -300,6 +335,9 @@ func (a *Agent) closeFlow(f *flow, final *CTEntry, now time.Time) {
 		return
 	}
 	a.classify(f, now)
+	if a.ts != nil {
+		a.m.add("podflow_tailnet_flows_total", lbl("device", f.src.Name, "exit_node", a.ts.tn.exitNode(), "application", f.app, "category", f.category), 1, now)
+	}
 	for _, end := range f.ends {
 		a.m.add("podflow_flows_total", lbl("ns", end.ns, "pod_name", end.name, "workload", end.workload, "application", f.app, "category", f.category), 1, now)
 	}
@@ -365,7 +403,7 @@ func (a *Agent) emitActive(now time.Time) {
 // event handles one conntrack NEW or DESTROY event.
 func (a *Agent) event(ev CTEvent, now time.Time) {
 	e := ev.Entry
-	if !e.Orig.Src.IsValid() {
+	if !e.Orig.Src.IsValid() || (a.ts != nil && !a.ts.relevant(e.Orig.Src, a.res)) {
 		return
 	}
 	f := a.flows[e.ID]
@@ -414,7 +452,7 @@ func (a *Agent) dumpEntries(entries []CTEntry, now time.Time) { a.reconcile(entr
 func (a *Agent) reconcile(entries []CTEntry, now time.Time, complete bool) {
 	a.gen++
 	for _, e := range entries {
-		if !e.Orig.Src.IsValid() {
+		if !e.Orig.Src.IsValid() || (a.ts != nil && !a.ts.relevant(e.Orig.Src, a.res)) {
 			continue
 		}
 		f := a.flows[e.ID]
