@@ -18,6 +18,7 @@ type Config struct {
 	ShortBytes  uint64 // flows below this many bytes are aggregated into one line per window
 	MinActive   uint64 // minimum bytes per interval for an "active" line
 	LogOverlay  bool
+	Tailnet     bool // also attribute traffic of Tailscale proxy pods on this node to tailnet devices
 	GeoDir      string
 	RulesFile   string
 	Fixtures    string

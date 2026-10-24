@@ -6,7 +6,6 @@
 package main
 
 import (
-	"bufio"
 	"os"
 	"runtime"
 	"strconv"
@@ -58,6 +57,7 @@ func loadConfig() Config {
 		ShortBytes:  getUint("SHORT_BYTES", 1024),
 		MinActive:   getUint("MIN_ACTIVE_BYTES", 1024),
 		LogOverlay:  getenv("LOG_OVERLAY", "false") == "true",
+		Tailnet:     getenv("TAILNET", "false") == "true",
 		GeoDir:      getenv("GEOIP_DIR", "/geoip"),
 		RulesFile:   os.Getenv("RULES_FILE"),
 		Fixtures:    os.Getenv("PODFLOW_KUBE_FIXTURES"),
@@ -108,10 +108,6 @@ func main() {
 		logf("NODE_NAME is required")
 		os.Exit(2)
 	}
-	if len(os.Args) > 1 && os.Args[1] == "-ts" {
-		runTS(cfg)
-		return
-	}
 
 	m := newMetrics()
 	declareMetrics(m)
@@ -133,8 +129,12 @@ func main() {
 		os.Exit(1)
 	}
 
-	out := bufio.NewWriterSize(os.Stdout, 64<<10)
+	out := newLineWriter(os.Stdout)
 	agent := newAgent(cfg, kube, res, dns, cls, m, out)
+	if cfg.Tailnet {
+		go (&tsManager{cfg: cfg, kube: kube, dns: dns, geo: geo, cls: cls, m: m, out: out, workers: map[string]*tsWorker{}}).loop()
+		logf("tailnet attribution on: following Tailscale proxy pods on this node")
+	}
 
 	if err := serveMetrics(cfg.BindIP+":"+cfg.Port, m); err != nil {
 		logf("metrics listener: %v", err)

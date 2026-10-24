@@ -6,24 +6,10 @@ import (
 	"fmt"
 	"os"
 	"runtime"
-	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
-
-// syncWriter serialises whole lines from several tailnet workers onto one stream. json.Encoder writes
-// each line with a single Write, so lines never interleave.
-type syncWriter struct {
-	mu sync.Mutex
-	w  *os.File
-}
-
-func (s *syncWriter) Write(b []byte) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.w.Write(b)
-}
 
 // tsWorker follows one Tailscale pod (an exit node or subnet router) from inside its network namespace.
 type tsWorker struct {
@@ -40,7 +26,7 @@ type tsManager struct {
 	geo     *GeoIP
 	cls     *Classifier
 	m       *Metrics
-	out     *syncWriter
+	out     *lineWriter
 	workers map[string]*tsWorker
 }
 
@@ -186,40 +172,13 @@ func (m *tsManager) sync() {
 	}
 }
 
-// runTS is `podflow -ts`: attribute forwarded tailnet traffic to devices.
-func runTS(cfg Config) {
-	m := newMetrics()
-	declareMetrics(m)
-	kube := newKubeCache()
-	if err := kube.start(cfg.Fixtures); err != nil {
-		logf("kube cache: %v", err)
-		os.Exit(1)
-	}
-	cls, err := newClassifier(cfg.RulesFile)
-	if err != nil {
-		logf("rules: %v", err)
-		os.Exit(1)
-	}
-	mgr := &tsManager{cfg: cfg, kube: kube, dns: newDNSCache(20000), geo: newGeoIP(cfg.GeoDir), cls: cls, m: m,
-		out: &syncWriter{w: os.Stdout}, workers: map[string]*tsWorker{}}
-	if err := serveMetrics(cfg.BindIP+":"+cfg.Port, m); err != nil {
-		logf("metrics listener: %v", err)
-		os.Exit(1)
-	}
-	logf("tailnet mode started on %s", cfg.Node)
-	lastGeo, lastHK := time.Now(), time.Now()
+// loop starts a worker for each Tailscale proxy pod on this node (and stops workers of pods that are gone).
+// It runs inside the main podflow process and shares its kube cache, DNS cache, GeoIP, classifier, metrics
+// and output: a second pod per node was too much for the 1GB edge nodes (each pod costs a container shim,
+// a pause container and its own caches), and nodes without Tailscale pods pay nothing here.
+func (m *tsManager) loop() {
 	for {
-		mgr.sync()
+		m.sync()
 		time.Sleep(15 * time.Second)
-		now := time.Now()
-		if now.Sub(lastGeo) >= 10*time.Minute {
-			mgr.geo.reload()
-			m.prune(now.Add(-3 * time.Hour))
-			lastGeo = now
-		}
-		if now.Sub(lastHK) >= 10*time.Second {
-			m.set("podflow_process_resident_memory_bytes", "", residentBytes(), now)
-			lastHK = now
-		}
 	}
 }

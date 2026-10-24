@@ -22,18 +22,24 @@ The design, measurements and phases are in
 | Classification | `classify.go` | Ordered rules (port, protocol, hostname suffix, ASN organisation, namespace) give an application and category. `RULES_FILE` (a JSON array of rules) is prepended to the defaults. Not deep packet inspection. |
 | Output | `flows.go`, `metrics.go` | Every flow is logged once cluster-wide: by the node hosting its source (an outside client is logged by the destination's node). Flows under `SHORT_BYTES` (plus all ICMP and DNS) are aggregated per window into one line with a `count`. Overlay (vxlan between nodes) is counted in metrics but not logged unless `LOG_OVERLAY=true`. |
 
-## Tailnet mode (`podflow -ts`)
+## Tailnet mode (`TAILNET=true`)
 
-Who sent the traffic that leaves through a Tailscale exit node or subnet router? The core agent only sees the proxy
-pod after its NAT. `podflow -ts` (DaemonSet `podflow-ts`, one pod per node) finds the Tailscale proxy pods on its node
-(`tailscale/ts-*`), enters each pod's network namespace (`setns`; needs `hostPID`, `SYS_ADMIN`, `SYS_PTRACE`) and reads
-conntrack there, where the original source is still the client's tailnet address. Device names come from the pod's own
-tailscaled through its local API socket (`/proc/<pid>/root/tmp/tailscaled.sock`, `GET /localapi/v0/status`): no
-Tailscale API key or OAuth client, nothing to expire. The proxy pod's own traffic is ignored (the core agent covers it).
+Who sent the traffic that leaves through a Tailscale exit node or subnet router? The core view only sees the proxy
+pod after its NAT. With `TAILNET=true` the same process also finds the Tailscale proxy pods on its node
+(`tailscale/ts-*`), enters each pod's network namespace (`setns`; needs `hostPID` and a privileged container) and
+reads conntrack there, where the original source is still the client's tailnet address. It switches on conntrack
+accounting inside each pod's namespace (the setting is per namespace and off in new ones). Device names come from the
+pod's own tailscaled through its local API socket (`/proc/<pid>/root/tmp/tailscaled.sock`,
+`GET /localapi/v0/status`): no Tailscale API key or OAuth client, nothing to expire. The proxy pod's own traffic is
+ignored (the core view covers it).
+
+It is deliberately part of the main process, not a second DaemonSet: on the 1GB edge nodes every extra pod (container
+shim, pause container, its own caches) pushes the node into page-cache thrashing, and nodes without Tailscale pods
+pay nothing.
 
 - Metrics: `podflow_tailnet_bytes_total{device,exit_node,direction,application,category}`,
   `podflow_tailnet_flows_total{device,exit_node,application,category}`, `podflow_tailnet_devices{exit_node}`.
-- Flow lines (same stream and labels as the core agent) have `src.kind="tailnet"`, `src.name` (device), `src.owner`
+- Flow lines (same stream and labels as the core view) have `src.kind="tailnet"`, `src.name` (device), `src.owner`
   and `exit_node`. Traffic between two tailnet devices that never touches a Tailscale pod in this cluster is invisible.
 
 `-init` turns on `net.netfilter.nf_conntrack_acct` and `nf_conntrack_timestamp` (both off by default) and exits; the
@@ -53,6 +59,7 @@ DaemonSet runs it as a privileged init container. The main container needs `NET_
 | `SHORT_BYTES` | `1024` | Flows below this many bytes are aggregated. |
 | `MIN_ACTIVE_BYTES` | `1024` | Minimum bytes in an interval for an `active` line. |
 | `LOG_OVERLAY` | `false` | Also log node-to-node vxlan flows. |
+| `TAILNET` | `false` | Attribute Tailscale proxy pods' forwarded traffic to tailnet devices (see above). |
 | `GEOIP_DIR` | `/geoip` | GeoLite2 databases. |
 | `RULES_FILE` | none | Extra classification rules (JSON array of `{app, category, proto, dports, host_suffix, org, ns, dst_kind}`), matched before the defaults. |
 | `PODFLOW_KUBE_FIXTURES` | none | Directory with `pods.json`, `services.json`, `nodes.json` (`kubectl get -o json`), for running off-cluster. |
