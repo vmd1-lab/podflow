@@ -4,7 +4,11 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -566,5 +570,36 @@ func TestTailnetUnknownDeviceFallsBackToItsAddress(t *testing.T) {
 	h.a.event(destroy(33, o, r, 3_000, 9_000), time.Now())
 	if ls := h.lines(t); len(ls) != 1 || ls[0].Src.Name != "100.100.100.9" {
 		t.Fatalf("unknown device: %+v", ls)
+	}
+}
+
+func TestStreamingListMatchesTheWholeListDecode(t *testing.T) {
+	list := `{"kind":"PodList","apiVersion":"v1","metadata":{"resourceVersion":"4242"},"items":[` +
+		string(podJSON("1", "nextcloud", "nextcloud-6d9f7c8b5-abcde", "ReplicaSet", "nextcloud-6d9f7c8b5", "hades-02", "10.42.2.40", false)) + `,` +
+		string(podJSON("2", "redis", "redis-0", "StatefulSet", "redis", "hades-02", "10.42.2.41", false)) + `]}`
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "token"), []byte("t"), 0o600)
+	old := saDir
+	saDir = dir
+	defer func() { saDir = old }()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(list)) }))
+	defer srv.Close()
+	k := newKubeCache()
+	k.client, k.baseURL = srv.Client(), srv.URL
+	rv, err := k.listOnce("/api/v1/pods", k.applyPod)
+	if err != nil || rv != "4242" {
+		t.Fatalf("rv=%q err=%v", rv, err)
+	}
+	if p := k.pod(addr("10.42.2.40")); p == nil || p.Workload != "deploy/nextcloud" {
+		t.Fatalf("first item: %+v", p)
+	}
+	if p := k.pod(addr("10.42.2.41")); p == nil || p.Workload != "sts/redis" {
+		t.Fatalf("second item: %+v", p)
+	}
+	// a list with no items, and "items": null, must not break the decoder
+	for _, body := range []string{`{"metadata":{"resourceVersion":"7"},"items":[]}`, `{"items":null,"metadata":{"resourceVersion":"8"}}`} {
+		if rv, err := streamList(strings.NewReader(body), func(string, json.RawMessage) {}); err != nil || rv == "" {
+			t.Fatalf("%s: rv=%q err=%v", body, rv, err)
+		}
 	}
 }

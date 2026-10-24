@@ -19,9 +19,8 @@ import (
 	"time"
 )
 
-const (
-	saDir = "/var/run/secrets/kubernetes.io/serviceaccount"
-)
+// saDir is where the pod's service account token and CA are mounted (a variable so tests can point elsewhere).
+var saDir = "/var/run/secrets/kubernetes.io/serviceaccount"
 
 // Pod is the slice of a Kubernetes pod the agent needs to attribute traffic.
 type Pod struct {
@@ -365,6 +364,54 @@ type listResp struct {
 	Items []json.RawMessage `json:"items"`
 }
 
+// streamList decodes a Kubernetes list one item at a time, so the whole response (about 3MB for this
+// cluster's pods) is never held in memory: the 1GB edge nodes have almost no headroom and a start-up spike
+// of tens of MB is enough to tip them into page-cache thrashing.
+func streamList(r io.Reader, apply func(typ string, raw json.RawMessage)) (rv string, err error) {
+	dec := json.NewDecoder(r)
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return "", fmt.Errorf("list: expected an object: %v", err)
+	}
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return "", err
+		}
+		switch key {
+		case "metadata":
+			var m struct {
+				ResourceVersion string `json:"resourceVersion"`
+			}
+			if err := dec.Decode(&m); err != nil {
+				return "", err
+			}
+			rv = m.ResourceVersion
+		case "items":
+			if t, err := dec.Token(); err != nil {
+				return "", err
+			} else if t == nil { // "items": null
+				continue
+			}
+			for dec.More() {
+				var it json.RawMessage
+				if err := dec.Decode(&it); err != nil {
+					return "", err
+				}
+				apply("ADDED", it)
+			}
+			if _, err := dec.Token(); err != nil { // closing ]
+				return "", err
+			}
+		default:
+			var skip json.RawMessage
+			if err := dec.Decode(&skip); err != nil {
+				return "", err
+			}
+		}
+	}
+	return rv, nil
+}
+
 type watchEvent struct {
 	Type   string          `json:"type"`
 	Object json.RawMessage `json:"object"`
@@ -400,14 +447,7 @@ func (k *KubeCache) listOnce(path string, apply func(typ string, raw json.RawMes
 		return "", err
 	}
 	defer resp.Body.Close()
-	var l listResp
-	if err := json.NewDecoder(resp.Body).Decode(&l); err != nil {
-		return "", err
-	}
-	for _, it := range l.Items {
-		apply("ADDED", it)
-	}
-	return l.Metadata.ResourceVersion, nil
+	return streamList(resp.Body, apply)
 }
 
 func (k *KubeCache) watchOnce(path, rv string, apply func(typ string, raw json.RawMessage)) error {
