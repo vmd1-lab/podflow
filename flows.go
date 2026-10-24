@@ -229,8 +229,8 @@ func (a *Agent) update(f *flow, e CTEntry, now time.Time) {
 		if !end.txIsOrig {
 			tx, rx = dR, dO
 		}
-		a.m.add("podflow_bytes_total", lbl("ns", end.ns, "pod_name", end.name, "workload", end.workload, "direction", "tx", "app", f.app, "category", f.category), float64(tx), now)
-		a.m.add("podflow_bytes_total", lbl("ns", end.ns, "pod_name", end.name, "workload", end.workload, "direction", "rx", "app", f.app, "category", f.category), float64(rx), now)
+		a.m.add("podflow_bytes_total", lbl("ns", end.ns, "pod_name", end.name, "workload", end.workload, "direction", "tx", "application", f.app, "category", f.category), float64(tx), now)
+		a.m.add("podflow_bytes_total", lbl("ns", end.ns, "pod_name", end.name, "workload", end.workload, "direction", "rx", "application", f.app, "category", f.category), float64(rx), now)
 		a.m.add("podflow_peer_bytes_total", lbl("ns", end.ns, "workload", end.workload, "direction", "tx", "peer_kind", end.peerKind, "peer_ns", end.peerNS, "peer_workload", end.peerWorkload, "peer_country", end.peerCountry), float64(tx), now)
 		a.m.add("podflow_peer_bytes_total", lbl("ns", end.ns, "workload", end.workload, "direction", "rx", "peer_kind", end.peerKind, "peer_ns", end.peerNS, "peer_workload", end.peerWorkload, "peer_country", end.peerCountry), float64(rx), now)
 	}
@@ -301,7 +301,7 @@ func (a *Agent) closeFlow(f *flow, final *CTEntry, now time.Time) {
 	}
 	a.classify(f, now)
 	for _, end := range f.ends {
-		a.m.add("podflow_flows_total", lbl("ns", end.ns, "pod_name", end.name, "workload", end.workload, "app", f.app, "category", f.category), 1, now)
+		a.m.add("podflow_flows_total", lbl("ns", end.ns, "pod_name", end.name, "workload", end.workload, "application", f.app, "category", f.category), 1, now)
 	}
 	if !a.shouldLog(f) {
 		return

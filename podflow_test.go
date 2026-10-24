@@ -332,10 +332,10 @@ func TestPodToServiceFlowIsAttributedOnBothSides(t *testing.T) {
 	}
 	got := h.metric("podflow_bytes_total")
 	for _, want := range []string{
-		`ns="nextcloud",pod_name="nextcloud-6d9f7c8b5-abcde",workload="deploy/nextcloud",direction="tx",app="PostgreSQL",category="Database"} 200000`,
-		`ns="nextcloud",pod_name="nextcloud-6d9f7c8b5-abcde",workload="deploy/nextcloud",direction="rx",app="PostgreSQL",category="Database"} 500000`,
-		`ns="cnpg",pod_name="pg-cluster-1",workload="sts/pg-cluster",direction="tx",app="PostgreSQL",category="Database"} 500000`,
-		`ns="cnpg",pod_name="pg-cluster-1",workload="sts/pg-cluster",direction="rx",app="PostgreSQL",category="Database"} 200000`,
+		`ns="nextcloud",pod_name="nextcloud-6d9f7c8b5-abcde",workload="deploy/nextcloud",direction="tx",application="PostgreSQL",category="Database"} 200000`,
+		`ns="nextcloud",pod_name="nextcloud-6d9f7c8b5-abcde",workload="deploy/nextcloud",direction="rx",application="PostgreSQL",category="Database"} 500000`,
+		`ns="cnpg",pod_name="pg-cluster-1",workload="sts/pg-cluster",direction="tx",application="PostgreSQL",category="Database"} 500000`,
+		`ns="cnpg",pod_name="pg-cluster-1",workload="sts/pg-cluster",direction="rx",application="PostgreSQL",category="Database"} 200000`,
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in\n%s", want, got)
@@ -389,7 +389,7 @@ func TestShortFlowsAreAggregatedAndOverlayIsNotLogged(t *testing.T) {
 	if len(ls) != 1 || ls[0].Count != 5 || !ls[0].Aggregated || ls[0].App != "DNS" || ls[0].TxBytes != 350 {
 		t.Fatalf("aggregate: %+v", ls)
 	}
-	if got := h.metric("podflow_bytes_total"); !strings.Contains(got, `app="Flannel",category="Overlay"`) {
+	if got := h.metric("podflow_bytes_total"); !strings.Contains(got, `application="Flannel",category="Overlay"`) {
 		t.Fatalf("overlay traffic must still be counted:\n%s", got)
 	}
 }
@@ -406,7 +406,7 @@ func TestDumpedDeltasAndActiveLines(t *testing.T) {
 	h.a.update(f, CTEntry{ID: 12, Orig: o, Reply: r, HasCounters: true, OBytes: 100_000, RBytes: 2_000_000}, now)
 	h.a.update(f, CTEntry{ID: 12, Orig: o, Reply: r, HasCounters: true, OBytes: 150_000, RBytes: 2_500_000}, now)
 	got := h.metric("podflow_bytes_total")
-	if !strings.Contains(got, `direction="rx",app="Backblaze B2",category="Storage"} 2.5e+06`) {
+	if !strings.Contains(got, `direction="rx",application="Backblaze B2",category="Storage"} 2.5e+06`) {
 		t.Fatalf("deltas must sum to the cumulative counter:\n%s", got)
 	}
 	h.a.lastActive = now.Add(-60 * time.Second)
@@ -453,7 +453,7 @@ func TestFlowsRunningBeforeTheAgentStartedAreBaselined(t *testing.T) {
 	grown.RBytes += 30_000
 	h.a.dumpEntries([]CTEntry{grown}, now.Add(30*time.Second))
 	got := h.metric("podflow_bytes_total")
-	if !strings.Contains(got, `direction="tx",app="PostgreSQL",category="Database"} 10000`) || !strings.Contains(got, `direction="rx",app="PostgreSQL",category="Database"} 30000`) {
+	if !strings.Contains(got, `direction="tx",application="PostgreSQL",category="Database"} 10000`) || !strings.Contains(got, `direction="rx",application="PostgreSQL",category="Database"} 30000`) {
 		t.Fatalf("only growth after the baseline counts:\n%s", got)
 	}
 }

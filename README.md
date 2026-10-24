@@ -45,11 +45,11 @@ DaemonSet runs it as a privileged init container. The main container needs `NET_
 
 ## Metrics
 
-Label names avoid `namespace` and `pod`, which Prometheus' own target labels would shadow.
+Label names avoid `namespace`, `pod` and `app`: the `kubernetes-pods` scrape job copies the pod's own labels (including `app=podflow`) onto every series, which would shadow them.
 
-- `podflow_bytes_total{ns,pod_name,workload,direction,app,category}`: `direction` is `tx`/`rx` from the pod's view.
+- `podflow_bytes_total{ns,pod_name,workload,direction,application,category}`: `direction` is `tx`/`rx` from the pod's view.
   Host-network and node traffic appears as `ns="_host"`, `pod_name=<node>`.
-- `podflow_flows_total{ns,pod_name,workload,app,category}`
+- `podflow_flows_total{ns,pod_name,workload,application,category}`
 - `podflow_peer_bytes_total{ns,workload,direction,peer_kind,peer_ns,peer_workload,peer_country}`
 - Health: `podflow_conntrack_events_total`, `podflow_conntrack_overflows_total`, `podflow_dump_*`,
   `podflow_flow_table_entries`, `podflow_dns_*`, `podflow_unresolved_endpoints_total`,
