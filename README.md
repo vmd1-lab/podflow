@@ -9,7 +9,7 @@ conntrack table over netlink, attributes every flow to a pod (or to the node for
   60s for flows that moved data).
 
 The design, measurements and phases are in
-[kubernetes/resources/applications/monitoring/PODFLOW-PLAN.md](../../kubernetes/resources/applications/monitoring/PODFLOW-PLAN.md).
+[kubernetes/resources/observability/monitoring/PODFLOW-PLAN.md](../../kubernetes/resources/observability/monitoring/PODFLOW-PLAN.md).
 
 ## How it works
 
