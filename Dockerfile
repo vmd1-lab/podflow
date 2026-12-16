@@ -7,7 +7,7 @@ COPY *.go ./
 RUN go vet ./... && go test ./... && go build -trimpath -ldflags "-s -w" -o /podflow .
 
 FROM scratch
-LABEL org.opencontainers.image.source="https://github.com/vmd1-lab/homelab" \
+LABEL org.opencontainers.image.source="https://github.com/vmd1-lab/podflow" \
       org.opencontainers.image.description="Per-pod network flow agent (conntrack to Prometheus and Loki)"
 COPY --from=build /podflow /podflow
 ENTRYPOINT ["/podflow"]
