@@ -1,4 +1,4 @@
-module github.com/vmd1/homelab/controllers/podflow
+module github.com/vmd1-lab/homelab/controllers/podflow
 
 go 1.27
 
